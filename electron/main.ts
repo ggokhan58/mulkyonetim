@@ -67,6 +67,15 @@ db.exec(`
     FOREIGN KEY(property_id) REFERENCES properties(id) ON DELETE CASCADE
   );
 
+  CREATE TABLE IF NOT EXISTS external_receipts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    payer TEXT NOT NULL,
+    account TEXT NOT NULL,
+    amount REAL NOT NULL CHECK(amount > 0),
+    receipt_date TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT ''
+  );
+
   CREATE TABLE IF NOT EXISTS transfers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     source_account TEXT,  -- Örn: "Nakit", "Havale (Tahir Çam)"
@@ -96,6 +105,14 @@ try { db.exec('ALTER TABLE properties ADD COLUMN note TEXT'); } catch (e) {}
 try { db.exec('ALTER TABLE properties ADD COLUMN contract_file_path TEXT'); } catch (e) {}
 try { db.exec("ALTER TABLE properties ADD COLUMN rent_history TEXT DEFAULT '[]'"); } catch (e) {}
 // --- YENİ EKLENEN HAVALE VE PAY SÜTUNLARI ---
+db.exec(`CREATE TABLE IF NOT EXISTS former_tenants (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  property_id INTEGER NOT NULL,
+  snapshot TEXT NOT NULL,
+  ended_on TEXT NOT NULL
+)`);
+try { db.exec('ALTER TABLE payments ADD COLUMN tenancy_id INTEGER'); } catch (e) {}
+
 try { db.exec("ALTER TABLE payments ADD COLUMN payment_method TEXT DEFAULT 'Nakit'"); } catch (e) {}
 try { db.exec('ALTER TABLE payments ADD COLUMN tahir_payi REAL DEFAULT 0'); } catch (e) {}
 try { db.exec('ALTER TABLE payments ADD COLUMN bekir_payi REAL DEFAULT 0'); } catch (e) {}
@@ -168,7 +185,7 @@ app.whenReady().then(() => {
                    WHEN 'Eylül' THEN 9 WHEN 'Ekim' THEN 10 WHEN 'Kasım' THEN 11 WHEN 'Aralık' THEN 12 
                  END DESC
                ) as rn
-        FROM payments
+        FROM payments WHERE tenancy_id IS NULL
       )
       SELECT 
         p.id, p.name, p.address, p.status, p.rent_history, p.rent_amount, p.tenant, p.tenant_phone, p.tenant_email, p.payment_due_day,p.contract_start_date, p.contract_end_date,p.note, p.contract_file_path,
@@ -224,10 +241,21 @@ ipcMain.handle('add-property', (_event, property) => {
   });
 
   // --- DÜZENLEME YAPMA ---
-  ipcMain.handle('update-property', (_event, property) => {
+  ipcMain.handle('update-property', (_event, property) => db.transaction(() => {
     const previous = db.prepare('SELECT * FROM properties WHERE id = ?').get(property.id);
     if (!previous) throw new Error('Mülk bulunamadı.');
-    const history = updatedRentHistory(previous, property);
+    if (property.change_tenant) {
+      const end = property.previous_tenant_end;
+      const start = property.contract_start_date;
+      const validDate = (v: string) => /^\d{4}-\d{2}-\d{2}$/.test(v || '') && Number.isFinite(Date.parse(v)) && new Date(v).toISOString().slice(0, 10) === v;
+      if (!validDate(end) || !validDate(start) || end >= start || (previous.contract_start_date && end < previous.contract_start_date))
+        throw new Error('Eski kiracının çıkış tarihi geçerli olmalı ve yeni sözleşme başlangıcından önce gelmelidir.');
+      if (!property.tenant?.trim()) throw new Error('Yeni kiracının adını girin.');
+      const archived = db.prepare('INSERT INTO former_tenants (property_id, snapshot, ended_on) VALUES (?, ?, ?)')
+        .run(property.id, JSON.stringify(previous), end);
+      db.prepare('UPDATE payments SET tenancy_id = ? WHERE property_id = ? AND tenancy_id IS NULL').run(archived.lastInsertRowid, property.id);
+    }
+    const history = updatedRentHistory(property.change_tenant ? null : previous, property.change_tenant ? { ...property, rent_effective_date: property.contract_start_date } : property);
     const stmt = db.prepare(`
       UPDATE properties 
       SET name = ?, address = ?, status = ?, rent_amount = ?, tenant = ?, tenant_phone = ?, tenant_email = ?, payment_status = ?, deduction_amount = ?, deduction_note = ?, payment_due_day = ?, contract_start_date = ?, contract_end_date = ?, note = ?, contract_file_path = ?, rent_history = ?
@@ -255,12 +283,16 @@ ipcMain.handle('add-property', (_event, property) => {
     );
     
     return property; // Güncellenmiş veriyi arayüze geri dönüyoruz
-  });
+  })());
 
   // ─── YENİ: ÖDEME GEÇMİŞİNİ GETİRME (Mülk ID'sine göre) ───
-  ipcMain.handle('get-payments', (_event, propertyId) => {
-    const stmt = db.prepare('SELECT * FROM payments WHERE property_id = ? ORDER BY year DESC, month DESC');
-    return stmt.all(propertyId);
+  ipcMain.handle('get-former-tenants', (_event, propertyId) => {
+    return db.prepare('SELECT * FROM former_tenants WHERE property_id = ? ORDER BY ended_on DESC, id DESC').all(propertyId)
+      .map((row: any) => ({ ...JSON.parse(row.snapshot), tenancy_id: row.id, ended_on: row.ended_on }));
+  });
+  ipcMain.handle('get-payments', (_event, propertyId, tenancyId = null) => {
+    const stmt = db.prepare('SELECT * FROM payments WHERE property_id = ? AND tenancy_id IS ? ORDER BY year DESC, month DESC');
+    return stmt.all(propertyId, tenancyId);
   });
 
   // ─── PDF SEÇME VE KOPYALAMA İŞLEMİ (ÇOKLU SEÇİM İÇİN GÜNCELLENDİ) ───
@@ -312,20 +344,22 @@ ipcMain.handle('add-property', (_event, property) => {
   
 // ─── ÖDEME KAYDETME/GÜNCELLEME ───
   ipcMain.handle('save-payment', (_event, payment) => {
+    if (payment.tenancy_id != null && !db.prepare('SELECT id FROM former_tenants WHERE id = ? AND property_id = ?').get(payment.tenancy_id, payment.property_id))
+      throw new Error('Kiracı kaydı bulunamadı.');
     if (payment.id) {
       const stmt = db.prepare(`
         UPDATE payments 
         SET month = ?, year = ?, payment_date = ?, status = ?, amount_paid = ?, deduction_amount = ?, note = ?, payment_method = ?, tahir_payi = ?, bekir_payi = ?, tarik_payi = ?, halil_payi = ?, ozcam_payi = ?, ozcam_insaat_payi = ?
-        WHERE id = ?
+        WHERE id = ? AND property_id = ? AND tenancy_id IS ?
       `);
-      stmt.run(payment.month, payment.year, payment.payment_date, payment.status, payment.amount_paid, payment.deduction_amount, payment.note, payment.payment_method, payment.tahir_payi, payment.bekir_payi, payment.tarik_payi, payment.halil_payi, payment.ozcam_payi, payment.ozcam_insaat_payi ?? 0, payment.id);
+      stmt.run(payment.month, payment.year, payment.payment_date, payment.status, payment.amount_paid, payment.deduction_amount, payment.note, payment.payment_method, payment.tahir_payi, payment.bekir_payi, payment.tarik_payi, payment.halil_payi, payment.ozcam_payi, payment.ozcam_insaat_payi ?? 0, payment.id, payment.property_id, payment.tenancy_id ?? null);
       return payment;
     } else {
       const stmt = db.prepare(`
-        INSERT INTO payments (property_id, month, year, payment_date, status, amount_paid, deduction_amount, note, payment_method, tahir_payi, bekir_payi, tarik_payi, halil_payi, ozcam_payi, ozcam_insaat_payi)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO payments (tenancy_id, property_id, month, year, payment_date, status, amount_paid, deduction_amount, note, payment_method, tahir_payi, bekir_payi, tarik_payi, halil_payi, ozcam_payi, ozcam_insaat_payi)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      const info = stmt.run(payment.property_id, payment.month, payment.year, payment.payment_date, payment.status, payment.amount_paid, payment.deduction_amount, payment.note, payment.payment_method, payment.tahir_payi, payment.bekir_payi, payment.tarik_payi, payment.halil_payi, payment.ozcam_payi, payment.ozcam_insaat_payi ?? 0);
+      const info = stmt.run(payment.tenancy_id ?? null, payment.property_id, payment.month, payment.year, payment.payment_date, payment.status, payment.amount_paid, payment.deduction_amount, payment.note, payment.payment_method, payment.tahir_payi, payment.bekir_payi, payment.tarik_payi, payment.halil_payi, payment.ozcam_payi, payment.ozcam_insaat_payi ?? 0);
       return { id: info.lastInsertRowid, ...payment };
     }
   });
@@ -349,14 +383,15 @@ ipcMain.handle('export-transactions-excel', async () => {
     });
     if (result.canceled || !result.filePath) return { canceled: true };
     // İki liste aynı veritabanı anlık görüntüsünden alınır.
-    const { payments, transfers } = db.transaction(() => ({
+    const { payments, transfers, receipts } = db.transaction(() => ({
       payments: db.prepare(`
         SELECT pay.*, COALESCE(p.name, 'Silinmiş mülk') AS property_name,
-               COALESCE(p.tenant, '') AS tenant
-        FROM payments pay LEFT JOIN properties p ON p.id = pay.property_id
+               COALESCE(json_extract(ft.snapshot, '$.tenant'), p.tenant, '') AS tenant
+        FROM payments pay LEFT JOIN properties p ON p.id = pay.property_id LEFT JOIN former_tenants ft ON ft.id = pay.tenancy_id
         ORDER BY pay.payment_date, pay.id
       `).all(),
-      transfers: db.prepare('SELECT * FROM transfers ORDER BY transfer_date, id').all()
+      transfers: db.prepare('SELECT * FROM transfers ORDER BY transfer_date, id').all(),
+      receipts: db.prepare('SELECT * FROM external_receipts ORDER BY receipt_date, id').all()
     }))();
     const workbook = buildExcelWorkbook([
       {
@@ -366,6 +401,12 @@ ipcMain.handle('export-transactions-excel', async () => {
         rows: payments.map((p: any) => [p.id, p.property_id, p.property_name, p.tenant, p.month, p.year,
           p.payment_date, p.status, p.payment_method, p.amount_paid ?? 0, p.deduction_amount ?? 0,
           p.status === 'Ödendi' ? p.amount_paid ?? 0 : 0, p.note])
+      },
+      {
+        name: 'Dış Tahsilatlar',
+        headers: ['Kayıt No', 'İşlem Tarihi', 'Kimden Alındı', 'Giriş Hesabı', 'Tutar', 'Açıklama'],
+        moneyColumns: [4], dateColumns: [1],
+        rows: receipts.map((r: any) => [r.id, r.receipt_date, r.payer, r.account, r.amount, r.description])
       },
       {
         name: 'Transfer ve Giderler',
@@ -468,7 +509,17 @@ ipcMain.handle('export-database', async () => {
         (i.n_in + ti.n_ti - o.n_out) as nakit_total
       FROM Incomes i, Outgoes o, TransferIncomes ti;
     `);
-    return stmt.get();
+    const summary = stmt.get();
+    const keys: Record<string, string> = {
+      'Nakit': 'nakit_total', 'Havale (Tahir Çam)': 'tahir_total',
+      'Havale (Bekir Çam)': 'bekir_total', 'Havale (Tarık Çam)': 'tarik_total',
+      'Havale (Halil Çam)': 'halil_total', 'Havale (Özçam Yönetim Kurulu)': 'ozcam_total',
+      'Havale (Özçam İnşaat)': 'ozcam_insaat_total'
+    };
+    for (const row of db.prepare('SELECT account, SUM(amount) AS total FROM external_receipts GROUP BY account').all()) {
+      if (keys[row.account]) summary[keys[row.account]] += row.total;
+    }
+    return summary;
   });
 
   // ─── YENİ: BELİRLİ BİR HESABA/YÖNTEME GÖRE TAHSİLAT DETAYLARINI GETİRME ───
@@ -476,14 +527,14 @@ ipcMain.handle('export-database', async () => {
     const stmt = db.prepare(`
       SELECT 
         p.name as property_name, 
-        p.tenant, 
+        COALESCE(json_extract(ft.snapshot, '$.tenant'), p.tenant) AS tenant,
         pay.month, 
         pay.year, 
         pay.payment_date, 
         pay.amount_paid, 
         pay.deduction_amount
       FROM payments pay
-      JOIN properties p ON pay.property_id = p.id
+      JOIN properties p ON pay.property_id = p.id LEFT JOIN former_tenants ft ON ft.id = pay.tenancy_id
       WHERE pay.payment_method = ? AND pay.status = 'Ödendi'
       ORDER BY 
         pay.year DESC, 
@@ -494,6 +545,28 @@ ipcMain.handle('export-database', async () => {
         END DESC
     `);
     return stmt.all(method);
+  });
+
+  ipcMain.handle('add-external-receipt', (_event, data) => {
+    const accounts = ['Nakit', 'Havale (Tahir Çam)', 'Havale (Bekir Çam)', 'Havale (Tarık Çam)',
+      'Havale (Halil Çam)', 'Havale (Özçam Yönetim Kurulu)', 'Havale (Özçam İnşaat)'];
+    if (!data || typeof data.payer !== 'string' || !data.payer.trim() || !accounts.includes(data.account)
+      || typeof data.amount !== 'number' || !Number.isFinite(data.amount) || data.amount <= 0
+      || typeof data.receipt_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(data.receipt_date)
+      || !Number.isFinite(Date.parse(data.receipt_date))
+      || new Date(data.receipt_date).toISOString().slice(0, 10) !== data.receipt_date
+      || (data.description !== undefined && typeof data.description !== 'string')) {
+      throw new Error('Kimden alındığını, hesabı, pozitif tutarı ve geçerli tarihi kontrol edin.');
+    }
+    const amount = Math.round(data.amount * 100) / 100;
+    if (!Number.isSafeInteger(Math.round(data.amount * 100)) || amount <= 0) throw new Error('Geçersiz tutar.');
+    const result = db.prepare('INSERT INTO external_receipts (payer, account, amount, receipt_date, description) VALUES (?, ?, ?, ?, ?)')
+      .run(data.payer.trim(), data.account, amount, data.receipt_date, (data.description || '').trim());
+    return { id: result.lastInsertRowid };
+  });
+  ipcMain.handle('get-external-receipts', () => db.prepare('SELECT * FROM external_receipts ORDER BY receipt_date DESC, id DESC').all());
+  ipcMain.handle('delete-external-receipt', (_event, id) => {
+    return db.prepare('DELETE FROM external_receipts WHERE id = ?').run(id).changes > 0;
   });
 
   // ─── PARA ÇIKIŞI / TRANSFER EKLEME ───

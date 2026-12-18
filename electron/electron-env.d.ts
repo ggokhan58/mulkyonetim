@@ -24,6 +24,9 @@ declare namespace NodeJS {
 // Used in Renderer process, expose in `preload.ts`
 interface Window {
   api: {
+    addExternalReceipt: (data: { payer: string; account: string; amount: number; receipt_date: string; description: string }) => Promise<{ id: number }>;
+    getExternalReceipts: () => Promise<import('../src/ExternalReceipts').ExternalReceipt[]>;
+    deleteExternalReceipt: (id: number) => Promise<boolean>;
     getAppVersion: () => Promise<string>;
     checkForUpdates: () => Promise<void>;
     fetchProperties: () => Promise<any[]>;
@@ -31,7 +34,8 @@ interface Window {
     updateProperty: (propertyData: any) => Promise<any>;
     deleteProperty: (id: number) => Promise<boolean>;
     deletePayment: (id: number) => Promise<boolean>;
-    fetchPayments: (propertyId: number) => Promise<any[]>;
+    fetchFormerTenants: (propertyId: number) => Promise<any[]>;
+    fetchPayments: (propertyId: number, tenancyId?: number) => Promise<any[]>;
     savePayment: (paymentData: any) => Promise<any>;
     selectPdf: () => Promise<string[] | null>;
     openPdf: (path: string) => Promise<boolean>;

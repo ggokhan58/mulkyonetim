@@ -2,6 +2,9 @@ import { contextBridge, ipcRenderer } from 'electron'
 
 // React'in kullanacağı API köprüsü
 const api = {
+  addExternalReceipt: (data: any) => ipcRenderer.invoke('add-external-receipt', data),
+  getExternalReceipts: () => ipcRenderer.invoke('get-external-receipts'),
+  deleteExternalReceipt: (id: number) => ipcRenderer.invoke('delete-external-receipt', id),
   getAppVersion: () => ipcRenderer.invoke('get-app-version'),
   checkForUpdates: () => ipcRenderer.invoke('check-for-updates'),
   fetchProperties: () => ipcRenderer.invoke('get-properties'),
@@ -11,7 +14,8 @@ const api = {
   deletePayment: (id: number) => ipcRenderer.invoke('delete-payment', id),
   
   // ─── ÖDEME FONKSİYONLARI ───
-  fetchPayments: (propertyId: number) => ipcRenderer.invoke('get-payments', propertyId),
+  fetchFormerTenants: (propertyId: number) => ipcRenderer.invoke('get-former-tenants', propertyId),
+  fetchPayments: (propertyId: number, tenancyId?: number) => ipcRenderer.invoke('get-payments', propertyId, tenancyId),
   savePayment: (paymentData: any) => ipcRenderer.invoke('save-payment', paymentData),
 
   // ─── PDF FONKSİYONLARI ───

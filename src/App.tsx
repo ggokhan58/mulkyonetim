@@ -1,9 +1,15 @@
+import ExternalReceipts from './ExternalReceipts';
+import { tenantBalance } from './tenant-balance';
 import { readRentHistory, periodRent } from './rent-history';
 import React, { useState, useEffect } from 'react';
 import { collectedAmount } from './payment-values';
 
 // TypeScript için veritabanı yapımızın tip tanımı
 interface Property {
+  tenancy_id?: number;
+  ended_on?: string;
+  change_tenant?: boolean;
+  previous_tenant_end?: string;
   id?: number;
   name: string;
   address: string;
@@ -72,6 +78,16 @@ function App() {
   // ─── ÖDEME GEÇMİŞİ MODAL STATE'LERİ ───
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
   const [selectedProperty, setSelectedProperty] = useState<Property | null>(null);
+  const [currentProperty, setCurrentProperty] = useState<Property | null>(null);
+  const [formerTenants, setFormerTenants] = useState<Property[]>([]);
+  const selectTenant = async (tenant: Property) => {
+    try {
+      const data = await window.api.fetchPayments(tenant.id!, tenant.tenancy_id);
+      setSelectedProperty(tenant);
+      setPropertyPayments(data);
+      setIsPaymentFormOpen(false);
+    } catch { alert('Kiracı geçmişi yüklenemedi.'); }
+  };
   const [propertyPayments, setPropertyPayments] = useState<any[]>([]);
   // YENİ: Hangi yılın görüntülendiğini tutan state (Varsayılan olarak bulunduğumuz yıl)
   const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
@@ -91,6 +107,7 @@ function App() {
   });
 
   // ─── PARA ÇIKIŞI / TRANSFER MODAL STATE'LERİ ───
+  const [receiptMode, setReceiptMode] = useState<'add' | 'history' | null>(null);
   const [isTransferFormOpen, setIsTransferFormOpen] = useState(false);
   const [isTransferHistoryOpen, setIsTransferHistoryOpen] = useState(false);
   const [transferHistoryList, setTransferHistoryList] = useState<any[]>([]);
@@ -142,7 +159,10 @@ function App() {
   const handlePropertyDoubleClick = async (property: Property) => {
     if (!property.id) return;
     setSelectedProperty(property);
+    setCurrentProperty(property);
+    setIsPaymentFormOpen(false);
     try {
+      setFormerTenants(await window.api.fetchFormerTenants(property.id));
       // @ts-ignore
       const data = await window.api.fetchPayments(property.id);
       setPropertyPayments(data);
@@ -166,7 +186,11 @@ function App() {
       // @ts-ignore
       // NOT: Backend (Electron) tarafında 'getPaymentsByMethod' adında bir fonksiyon yazacağız
       const data = await window.api.getPaymentsByMethod(methodString);
-      setAccountDetails(data || []);
+      const receipts = await window.api.getExternalReceipts();
+      setAccountDetails([...(data || []), ...receipts.filter(row => row.account === methodString).map(row => ({
+        property_name: 'Dış Tahsilat', tenant: row.payer, month: '—', year: '',
+        payment_date: row.receipt_date, amount_paid: row.amount, deduction_amount: 0
+      }))]);
     } catch (error) {
       console.error("Hesap detayları çekilemedi:", error);
     }
@@ -184,6 +208,7 @@ function App() {
       const formattedPayment = {
         ...paymentFormData,
         property_id: selectedProperty.id,
+        tenancy_id: selectedProperty.tenancy_id,
         amount_paid: amountPaid,
         deduction_amount: Number(paymentFormData.deduction_amount) || 0,
         year: selectedYear,
@@ -202,7 +227,7 @@ function App() {
       
       // Listeyi yenile
       // @ts-ignore
-      const updatedPayments = await window.api.fetchPayments(selectedProperty.id);
+      const updatedPayments = await window.api.fetchPayments(selectedProperty.id!, selectedProperty.tenancy_id);
       setPropertyPayments(updatedPayments);
       setIsPaymentFormOpen(false);
       
@@ -210,6 +235,7 @@ function App() {
       fetchFinanceSummary();
     } catch (error) {
       console.error("Ödeme kaydedilemedi:", error);
+      alert(error instanceof Error ? error.message : "Ödeme kaydedilemedi.");
     }
   };
 
@@ -252,7 +278,7 @@ function App() {
       await window.api.deletePayment(paymentFormData.id);
       
       // @ts-ignore
-      const updatedPayments = await window.api.fetchPayments(selectedProperty.id);
+      const updatedPayments = await window.api.fetchPayments(selectedProperty.id!, selectedProperty.tenancy_id);
       setPropertyPayments(updatedPayments);
       setIsPaymentFormOpen(false);
       fetchProperties(); // Ana tabloyu da tazele ki Aralık silinince Haziran geri gelsin
@@ -358,7 +384,7 @@ function App() {
         setFormData(prev => ({ ...prev, contract_file_path: newPathsString }));
 
         // 2. Eğer mevcut bir kayıt düzenleniyorsa, anında veritabanına kaydet (Auto-Save)
-        if (formData.id) {
+        if (formData.id && !formData.change_tenant) {
           const formattedData = {
             ...properties.find(p => p.id === formData.id),
             rent_effective_date: '',
@@ -385,7 +411,7 @@ function App() {
     setFormData(prev => ({ ...prev, contract_file_path: newPathsString }));
 
     // 2. Veritabanını anında güncelle
-    if (formData.id) {
+    if (formData.id && !formData.change_tenant) {
        const formattedData = {
             ...properties.find(p => p.id === formData.id),
             rent_effective_date: '',
@@ -412,7 +438,7 @@ function App() {
 
   // Düzenle Butonuna Tıklanınca
   const handleEditClick = (property: Property) => {
-    setFormData({ ...property, rent_effective_date: '' }); // Seçili mülkün verilerini forma doldur
+    setFormData({ ...property, change_tenant: false, rent_effective_date: '' }); // Seçili mülkün verilerini forma doldur
     setIsModalOpen(true);  // Modalı aç
   };
 
@@ -423,6 +449,7 @@ function App() {
     try {
       const formattedData = {
         ...formData,
+        rent_effective_date: formData.change_tenant ? formData.contract_start_date : formData.rent_effective_date,
         rent_amount: Number(formData.rent_amount) || 0,
         deduction_amount: Number(formData.deduction_amount) || 0,
         payment_due_day: Number(formData.payment_due_day) || 1
@@ -972,7 +999,7 @@ function App() {
                           </h3>
                           <div className="flex flex-wrap gap-2">
                             <button type="button" onClick={handleExportExcel} disabled={isExportingExcel}
-                              title="Tüm dönemlerdeki ödeme, transfer ve gider kayıtlarını dışa aktarır."
+                              title="Tüm dönemlerdeki ödeme, dış tahsilat, transfer ve gider kayıtlarını dışa aktarır."
                               className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-3 py-2 rounded-lg text-xs font-bold">
                               {isExportingExcel ? 'Hazırlanıyor…' : 'Tüm İşlemler → Excel'}
                             </button>
@@ -983,6 +1010,8 @@ function App() {
                               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" /></svg>
                               Çıkış Geçmişi
                             </button>
+                            <button onClick={() => setReceiptMode('add')} className="bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 px-3 py-1.5 rounded-lg text-xs font-bold">+ Tahsilat Ekle</button>
+                            <button onClick={() => setReceiptMode('history')} className="bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-1.5 rounded-lg text-xs font-bold">Tahsilat Geçmişi</button>
                             <button 
                               onClick={() => setIsTransferFormOpen(true)}
                               className="bg-orange-50 hover:bg-orange-100 border border-orange-200 text-orange-700 px-3 py-1.5 rounded-lg text-xs font-bold transition-all shadow-sm flex items-center gap-1.5"
@@ -1266,6 +1295,7 @@ function App() {
                                   <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
                                   Kiracı Bilgisini Güncelle
                                 </button>
+                                <button onClick={() => handlePropertyDoubleClick(prop)} className="w-full mt-2 text-blue-700 text-xs font-bold py-2">Eski / mevcut kiracı · Borç ve ödemeler</button>
                               </div>
 
                             </div>
@@ -1300,9 +1330,9 @@ function App() {
 
                 <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-8 max-w-2xl">
                   <h3 className="font-bold text-gray-900 text-lg mb-2">Excel İşlem Raporu</h3>
-                  <p className="text-sm text-gray-500 mb-6">Tüm dönemlere ait ödeme kayıtları, hesaplar arası transferler ve giderler ayrı sayfalarda .xlsx olarak kaydedilir. Tutarlar sayısaldır; Excel'de filtreleyebilir ve toplayabilirsiniz.</p>
+                  <p className="text-sm text-gray-500 mb-6">Tüm dönemlere ait ödeme kayıtları, dış tahsilatlar, hesaplar arası transferler ve giderler ayrı sayfalarda .xlsx olarak kaydedilir. Tutarlar sayısaldır; Excel'de filtreleyebilir ve toplayabilirsiniz.</p>
                   <button type="button" onClick={handleExportExcel} disabled={isExportingExcel}
-                              title="Tüm dönemlerdeki ödeme, transfer ve gider kayıtlarını dışa aktarır."
+                              title="Tüm dönemlerdeki ödeme, dış tahsilat, transfer ve gider kayıtlarını dışa aktarır."
                               className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-3 py-2 rounded-lg text-xs font-bold">
                               {isExportingExcel ? 'Hazırlanıyor…' : 'Tüm İşlemler → Excel'}
                             </button>
@@ -1424,7 +1454,7 @@ function App() {
                 <div className="col-span-2">
                   <label className="block text-sm font-semibold text-gray-700 mb-1">Yeni tutarın geçerlilik tarihi</label>
                   <input type="date" name="rent_effective_date" value={formData.rent_effective_date || ''} onChange={handleInputChange}
-                    required={!formData.id || Number(formData.rent_amount) !== Number(properties.find(p => p.id === formData.id)?.rent_amount)}
+                    disabled={formData.change_tenant} required={!formData.change_tenant && (!formData.id || Number(formData.rent_amount) !== Number(properties.find(p => p.id === formData.id)?.rent_amount))}
                     className="w-full border border-gray-200 rounded-lg px-4 py-2.5 text-sm" />
                   <p className="text-xs text-gray-500 mt-1">Yeni tutar, bu tarihten sonraki sözleşmeye kadar geçerlidir. Aylık kira, ödeme gününe göre belirlenir; ay içinde bölünmez. Kayıtlı tahsilatlar değişmez.</p>
                   {readRentHistory(formData.rent_history).map(period => (
@@ -1447,8 +1477,15 @@ function App() {
               </div>
 
               <div className="space-y-1">
+                {formData.id && !formData.change_tenant && <button type="button" className="block mb-3 px-4 py-2 bg-blue-50 text-blue-700 rounded-lg font-bold" onClick={() => setFormData({ ...formData, change_tenant: true, previous_tenant_end: '', tenant: '', tenant_phone: '', tenant_email: '', contract_start_date: '', contract_end_date: '', contract_file_path: '', rent_history: '[]', rent_effective_date: '', rent_amount: '', note: '', status: 'Dolu' })}>Yeni kiracıya geç</button>}
+                {formData.change_tenant && <div className="p-3 mb-3 bg-amber-50 rounded-lg text-sm">
+                  <p>Eski kiracının sözleşmesi, borçları ve ödemeleri saklanır. Yeni kiracı için aşağıdaki bilgileri doldurun.</p>
+                  <label className="block mt-2">Eski kiracının çıkış tarihi
+                    <input type="date" required value={formData.previous_tenant_end || ''} onChange={e => setFormData({ ...formData, previous_tenant_end: e.target.value })} className="block border rounded p-2" />
+                  </label>
+                </div>}
                 <label className="text-xs font-bold text-gray-500 uppercase tracking-wide">Kiracı Adı Soyadı</label>
-                <input type="text" name="tenant" value={formData.tenant} onChange={handleInputChange} className="w-full border border-gray-200 rounded-lg px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all bg-gray-50 focus:bg-white" placeholder="Mülk boş ise boş bırakın" />
+                <input type="text" name="tenant" required={formData.change_tenant} value={formData.tenant} onChange={handleInputChange} className="w-full border border-gray-200 rounded-lg px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all bg-gray-50 focus:bg-white" placeholder="Mülk boş ise boş bırakın" />
               </div>
               {/* YENİ EKLENEN İLETİŞİM ALANLARI */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1468,7 +1505,7 @@ function App() {
                   <label className="text-xs font-bold text-gray-500 uppercase tracking-wide">Sözleşme Başlangıç Tarihi</label>
                   <input 
                     type="date" 
-                    name="contract_start_date" 
+                    name="contract_start_date" required={formData.change_tenant}
                     value={formData.contract_start_date || ''} 
                     onChange={handleInputChange} 
                     className="w-full border border-gray-200 rounded-lg px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all bg-gray-50 focus:bg-white" 
@@ -1596,6 +1633,23 @@ function App() {
               </button>
             </div>
 
+            <div className="px-6 py-3 border-b space-y-2">
+              <label className="text-sm font-bold">Kiracı dönemi
+                <select className="ml-3 border rounded-lg p-2" value={selectedProperty.tenancy_id || 'current'} onChange={e => {
+                  const tenant = e.target.value === 'current' ? currentProperty : formerTenants.find(t => t.tenancy_id === Number(e.target.value));
+                  if (tenant) void selectTenant(tenant);
+                }}>
+                  <option value="current">Mevcut: {currentProperty?.tenant || 'Kiracı yok'}</option>
+                  {formerTenants.map(t => <option key={t.tenancy_id} value={t.tenancy_id}>Eski: {t.tenant} — Çıkış: {t.ended_on}</option>)}
+                </select>
+              </label>
+              <p className="text-xs text-gray-500">{selectedProperty.contract_start_date || 'Başlangıç bilinmiyor'} — {selectedProperty.ended_on || 'Devam ediyor'} · {selectedProperty.tenant_phone || 'Telefon yok'}</p>
+              {parsePaths(selectedProperty.contract_file_path).map((file, i) => <button key={file} className="text-xs text-blue-700 mr-3" onClick={() => window.api.openPdf(file)}>Sözleşme {i + 1}</button>)}
+              {(() => { const balance = tenantBalance(selectedProperty, propertyPayments); return <div className="text-sm">
+                <strong className="text-red-700">Vadesi gelen kalan borç: ₺{balance.debt.toLocaleString('tr-TR')}</strong>
+                <p className="text-xs text-gray-500">{balance.unknown ? 'Geçmiş sözleşme bilgileri eksik; tutar yalnızca bilinen dönemleri kapsar.' : 'Bilinen kira tutarlarından ödenen tutar ve kesintiler düşülür.'} Aylık vade esas alınır; kıst kira hesaplanmaz.</p>
+              </div>; })()}
+            </div>
             <div className="p-6 overflow-y-auto flex-1 grid grid-cols-1 md:grid-cols-3 gap-6">
               
               {/* Sol Taraf: 12 Ayın Grid Listesi */}
@@ -1609,7 +1663,7 @@ function App() {
                       onChange={(e) => setSelectedYear(Number(e.target.value))}
                       className="bg-gray-100 border-none rounded-lg px-3 py-1 font-bold text-sm text-gray-800 focus:ring-2 focus:ring-blue-500/20 outline-none cursor-pointer"
                     >
-                      {[2024, 2025, 2026, 2027, 2028].map(year => (
+                      {Array.from(new Set([new Date().getFullYear(), ...propertyPayments.map(p => p.year), ...Array.from({ length: Math.max(1, new Date().getFullYear() + 2 - Number(selectedProperty.contract_start_date?.slice(0, 4) || 2024)) }, (_, i) => Number(selectedProperty.contract_start_date?.slice(0, 4) || 2024) + i)])).sort((a, b) => a - b).map(year => (
                         <option key={year} value={year}>{year} Yılı</option>
                       ))}
                     </select>
@@ -1620,7 +1674,9 @@ function App() {
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                   {monthsList.map((month) => {
                     const payment = getPaymentForMonth(month);
-                    const expectedRent = periodRent(readRentHistory(selectedProperty.rent_history), selectedYear, monthsList.indexOf(month), Number(selectedProperty.payment_due_day));
+                    const monthKey = `${selectedYear}-${String(monthsList.indexOf(month) + 1).padStart(2, '0')}`;
+                    const outsideTenancy = Boolean((selectedProperty.contract_start_date && monthKey < selectedProperty.contract_start_date.slice(0, 7)) || (selectedProperty.ended_on && monthKey > selectedProperty.ended_on.slice(0, 7)));
+                    const expectedRent = outsideTenancy ? undefined : periodRent(readRentHistory(selectedProperty.rent_history), selectedYear, monthsList.indexOf(month), Number(selectedProperty.payment_due_day));
                     let statusStyle = "bg-gray-50 border-gray-200 text-gray-400";
                     if (payment?.status === 'Ödendi') statusStyle = "bg-emerald-50 border-emerald-200 text-emerald-800 shadow-sm";
                     if (payment?.status === 'Gecikti') statusStyle = "bg-red-50 border-red-200 text-red-800 shadow-sm";
@@ -1629,6 +1685,7 @@ function App() {
                       <div 
                         key={month}
                         onClick={() => {
+                          if (outsideTenancy && !payment) return;
                           setPaymentFormData({
                             id: payment?.id || undefined,
                             month: month,
@@ -1667,11 +1724,11 @@ function App() {
                             <div className="text-[10px] opacity-75 mt-0.5">{payment.payment_date}</div>
                           </div>
                         ) : (
-                          <span className="text-[11px] text-gray-400 italic mt-auto">{expectedRent === undefined ? 'Sözleşme tutarı bilinmiyor' : `Sözleşme: ₺${expectedRent.toLocaleString('tr-TR')}`}</span>
+                          <span className="text-[11px] text-gray-400 italic mt-auto">{outsideTenancy ? 'Kiracılık dönemi dışında' : expectedRent === undefined ? 'Sözleşme tutarı bilinmiyor' : `Sözleşme: ₺${expectedRent.toLocaleString('tr-TR')}`}</span>
                         )}
                         
                         <div className="absolute inset-0 bg-blue-600/5 rounded-xl opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-xs font-bold text-blue-700">
-                          {payment ? 'Düzenle' : 'Ödeme Gir'}
+                          {payment ? 'Düzenle' : outsideTenancy ? 'Kiracılık dönemi dışında' : 'Ödeme Gir'}
                         </div>
                       </div>
                     );
@@ -1830,7 +1887,7 @@ function App() {
                   <svg className="w-5 h-5 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z" /></svg>
                   {selectedAccountName} — Kasa Dökümü
                 </h3>
-                <p className="text-xs text-gray-400 mt-1">Bu hesaba giriş yapan mülklerin detaylı listesi.</p>
+                <p className="text-xs text-gray-400 mt-1">Bu hesaba gelen kira ödemeleri ve dış tahsilatlar.</p>
               </div>
               <button 
                 onClick={() => setIsAccountModalOpen(false)}
@@ -1852,7 +1909,7 @@ function App() {
                 <table className="w-full text-left border-collapse bg-white">
                   <thead>
                     <tr className="bg-gray-100/80 border-b border-gray-200 text-gray-500 text-[11px] font-black uppercase tracking-wider sticky top-0 shadow-sm">
-                      <th className="py-4 px-6">Mülk Adı / Kiracı</th>
+                      <th className="py-4 px-6">Mülk / Kimden Alındı</th>
                       <th className="py-4 px-6">Ait Olduğu Ay</th>
                       <th className="py-4 px-6">İşlem Tarihi</th>
                       <th className="py-4 px-6 text-right">Tahsil Edilen (Net)</th>
@@ -1983,6 +2040,8 @@ function App() {
           </div>
         </div>
       )}
+
+      {receiptMode && <ExternalReceipts mode={receiptMode} onClose={() => setReceiptMode(null)} onChange={() => { void fetchFinanceSummary(); }} />}
 
       {/* ─── PARA ÇIKIŞI / TRANSFER GEÇMİŞİ MODALI ─── */}
       {isTransferHistoryOpen && (

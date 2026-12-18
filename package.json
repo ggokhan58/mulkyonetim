@@ -1,7 +1,7 @@
 {
   "name": "mulk-yonetim",
   "private": true,
-  "version": "1.0.9",
+  "version": "1.0.11",
   "author": "CZT Studios",
   "description": "Mülk ve Kira Yönetim Sistemi",
   "type": "module",
